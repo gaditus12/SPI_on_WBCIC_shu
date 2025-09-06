@@ -1,0 +1,12 @@
+# Core scientific stack
+numpy
+pandas
+scipy
+
+# ML + utilities
+scikit-learn
+tqdm
+
+# EEG I/O & filtering
+mne
+pyEDFlib # needed by MNE to read EDF/BDF files
