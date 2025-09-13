@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 wbcic2c_univariate.py
@@ -6,12 +5,16 @@ wbcic2c_univariate.py
 Per-channel univariate MI pipeline for WBCIC 2C CSVs produced by wbcic2c_ingest.py.
 Emits a directory layout compatible with your feature_summarizer.py and graph_maker.py.
 
-Outputs under: --out_root / <run_id> / p{pid}_{task}_{mode} / model=... / channel=...
-and a cross-subject summary CSV at: <out_root>/<run_id>/summary_all_patients.csv
+Outputs under: --out_root / p{pid}_{task}_{mode} / model=... / channel=...
+and a cross-subject summary CSV at: <out_root>/summary_all_patients.csv
+
+NEW:
+- --session_combi: Combine all sessions of a patient into one analysis (epochs are renumbered;
+  channel set is the intersection across that patient's sessions).
 """
 import argparse, json, logging, os, re
 from pathlib import Path
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Iterable
 from datetime import datetime
 import numpy as np
 import pandas as pd
@@ -102,7 +105,7 @@ def spi_states_waveform(x: np.ndarray, fs: float, fmin: float, fmax: float, pref
 def extract_features_for_epoch(
     x: np.ndarray,
     fs: float,
-    include_gamma: bool = True,   # kept for signature; must be True to get all 10
+    include_gamma: bool = True,
     spi_bands=None,
     feature_mode: str = "all",
 ) -> Dict[str, float]:
@@ -118,24 +121,20 @@ def extract_features_for_epoch(
 
     # ===== DOMAIN-10 FEATURES =====
     if feature_mode != "spi_only":
-        # Welch PSD once
         f, Pxx = welch(x, fs=fs, nperseg=min(256, len(x)), noverlap=None)
         in_band = lambda lo, hi: (f >= lo) & (f < hi)
         mask_total = in_band(4, 45)
         Ptot = np.trapz(Pxx[mask_total], f[mask_total]) + 1e-12
 
-        # band log power + relative power
         for name, (lo, hi) in bands.items():
             m = in_band(lo, hi)
             bp = np.trapz(Pxx[m], f[m]) + 1e-12
             feats[f"logvar_{name}"] = float(np.log(bp))
             feats[f"rel_{name}"] = float(bp / Ptot)
 
-        # Hjorth parameters (mobility & complexity)
         def _hjorth_mob(s):
             v = np.var(s)
             return float(np.sqrt(np.var(np.diff(s)) / (v + 1e-12)))
-
         def _hjorth_comp(s):
             mob = _hjorth_mob(s)
             mob_d = _hjorth_mob(np.diff(s))
@@ -144,7 +143,6 @@ def extract_features_for_epoch(
         feats["hjorth_mob"] = _hjorth_mob(x)
         feats["hjorth_comp"] = _hjorth_comp(x)
 
-        # Reorder to exactly match your list
         desired = [
             "hjorth_comp",
             "rel_theta",
@@ -187,6 +185,9 @@ def build_feature_table(raw_df: pd.DataFrame, include_gamma=True, use_tqdm=True,
         it_ch = tqdm(chan_cols, desc=f" epoch {ep} channels", leave=False) if use_tqdm else chan_cols
         for ch in it_ch:
             x = seg[ch].to_numpy()
+            # if any NaN in this channel/epoch, skip (prevents feature calc failures)
+            if not np.isfinite(x).all():
+                continue
             feats = extract_features_for_epoch(x, fs, include_gamma=include_gamma, spi_bands=spi_bands, feature_mode=feature_mode)
             rows.append({"epoch": int(ep), "channel": ch, "label": labels_by_epoch.loc[ep], **feats})
     feat_df = pd.DataFrame(rows)
@@ -248,10 +249,11 @@ def choose_outer_splits(y: np.ndarray, max_splits=5) -> int:
 def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, label_encoder: LabelEncoder,
                            feature_cols: List[str], p0: float, k_grid=(5,8,10), use_tqdm=True):
     ch_df = feat_df[feat_df["channel"] == channel].reset_index(drop=True)
+    if ch_df.empty:
+        return []
     y = label_encoder.transform(ch_df["label"].values)
     X = ch_df[feature_cols].to_numpy()
     n_splits = choose_outer_splits(y, max_splits=5)
-    fold_iter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42).split(X, y)
     models = get_models(); pipes = build_pipelines(models)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -264,14 +266,11 @@ def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, l
         gs = GridSearchCV(pipe, {"fs__k": list(k_grid)}, cv=inner,
                           scoring="accuracy", n_jobs=-1, refit=True)
 
-
-        # ⚠️ re-create folds fresh for each model
         outer = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
         for tr, te in outer.split(X, y):
             gs.fit(X[tr], y[tr])
             best_pipe = gs.best_estimator_
             y_pred = best_pipe.predict(X[te])
-
 
             y_true_all.extend(y[te]); y_pred_all.extend(y_pred)
             # aggregate importance mask if available
@@ -291,7 +290,6 @@ def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, l
         n_correct = int(np.sum(np.array(y_true_all) == np.array(y_pred_all)))
         pval = binomial_p_value(n_correct, n_total, p0=p0)
 
-        # Save importances (avg mask as pseudo-importance; replace with coef_ if needed)
         ch_dir = out_dir / f"model={model_name}" / f"channel={channel}"
         ch_dir.mkdir(parents=True, exist_ok=True)
         if fold_importances:
@@ -320,6 +318,26 @@ def parse_subjects_arg(arg: str) -> List[str]:
         return ["all"]
     return [s.strip() for s in arg.split(",") if s.strip()]
 
+def parse_pid_sid_from_name(name: str) -> Tuple[int, int]:
+    m = re.search(r"sub-(\d+)_ses-(\d+)", name)
+    if not m:
+        return None, None
+    return int(m.group(1)), int(m.group(2))
+
+def intersect_channels_across(files: Iterable[Path], include: set, exclude: set) -> List[str]:
+    """Return the intersection of EEG-* columns across given CSVs after include/exclude filtering."""
+    common = None
+    for fp in files:
+        df_head = pd.read_csv(fp, nrows=1)
+        chans = [c for c in df_head.columns if c.startswith("EEG-")]
+        if include:
+            chans = [c for c in chans if c.replace("EEG-","") in include]
+        if exclude:
+            chans = [c for c in chans if c.replace("EEG-","") not in exclude]
+        s = set(chans)
+        common = s if common is None else (common & s)
+    return sorted(common or [])
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv_dir", type=str, required=True, help="Folder with WBCIC2C_sub-xxx_ses-yy.csv files (from ingest).")
@@ -336,18 +354,19 @@ def main():
     ap.add_argument("--run_tag", type=str, default="", help="Optional extra tag for the run_id.")
     ap.add_argument("--no_tqdm", action="store_true", help="Disable progress bars.")
     ap.add_argument("--verbose", action="store_true", help="Verbose logging (DEBUG).")
+    ap.add_argument("--session_combi", action="store_true",
+                    help="Combine all sessions per patient into a single analysis (intersects channel set; renumbers epochs).")
     args = ap.parse_args()
 
-    # Build a human-readable run_id
+    # Build a human-readable run_id (kept for provenance)
     ch_list = [s.strip() for s in args.include_channels.split(",") if s.strip()]
     ch_tag = f"ch{len(ch_list) if ch_list else 'All'}"
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     run_id = args.run_tag or f"{ts}_2C_{args.feature_mode}_{ch_tag}"
 
-    # Redirect all outputs under this run directory
+    # Redirect provenance under this run directory
     run_dir = Path(args.out_root) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-
 
     # Save run config
     with open(run_dir / "config.json", "w", encoding="utf-8") as f:
@@ -358,7 +377,7 @@ def main():
     csv_dir = Path(args.csv_dir)
     out_root = Path(args.out_root); out_root.mkdir(parents=True, exist_ok=True)
 
-    # Persist config/provenance
+    # Persist config/provenance at out_root too (legacy)
     cfg = vars(args).copy()
     (out_root / "config.json").write_text(json.dumps(cfg, indent=2))
 
@@ -373,69 +392,171 @@ def main():
     if not files:
         raise SystemExit(f"No CSV files found in {csv_dir} (subjects filter={args.subjects}).")
 
+    # Helper to parse subject/session
+    parsed = [(p,)+parse_pid_sid_from_name(p.name) for p in files]
+    parsed = [(p, pid, sid) for (p, pid, sid) in parsed if pid is not None]
+
     all_rows = []
-    for p in tqdm(files, desc="Subjects"):
-        m = re.search(r"sub-(\d+)_ses-(\d+)", p.name)
-        if not m:
-            logging.warning(f"Skip {p.name} (unexpected filename).")
-            continue
-        pid = int(m.group(1))
-        sid = int(m.group(2))
-        patient_dir, tag = patient_out_dir(out_root, pid, args.binary, args.feature_mode)
 
-        raw = pd.read_csv(p)
-        # Filter to binary left/right (labels are 'left'/'right' from ingest)
-        if args.binary:
-            raw = raw[raw["label"].isin(["left","right"])].copy()
-        # Channel include/exclude
-        chan_cols = [c for c in raw.columns if c.startswith("EEG-")]
-        if include:
-            chan_cols = [c for c in chan_cols if c.replace("EEG-","") in include]
-        if exclude:
-            chan_cols = [c for c in chan_cols if c.replace("EEG-","") not in exclude]
-        # Rebuild raw with selected columns for feature extraction
-        use = ["epoch","label","time"] + chan_cols
-        raw = raw[use]
+    if args.session_combi:
+        logging.info("Running in --session_combi mode: combining sessions per patient.")
+        # Group files by patient
+        by_patient: Dict[int, List[Path]] = {}
+        for p, pid, sid in parsed:
+            by_patient.setdefault(pid, []).append(p)
 
-        # Build features
-        spi_bands = None
-        if args.spi_bands and args.spi_bands.strip().lower() not in {"", "all", "auto"}:
-            toks = [t.strip().lower() for t in args.spi_bands.split(",") if t.strip()]
-            allowed = {"theta","mu","beta","gamma"}
-            spi_bands = {t for t in toks if t in allowed}
-            if "gamma" in spi_bands and not args.include_gamma:
-                logging.warning("`--spi_bands` includes 'gamma' but --include_gamma=0; ignoring 'gamma'.")
-                spi_bands.discard("gamma")
+        for pid in tqdm(sorted(by_patient.keys()), desc="Patients"):
+            patient_files = sorted(by_patient[pid])
+            patient_dir, tag = patient_out_dir(out_root, pid, args.binary, args.feature_mode)
 
-        feat_df, fs = build_feature_table(raw, include_gamma=bool(args.include_gamma), use_tqdm=not args.no_tqdm,
-                                          spi_bands=spi_bands, feature_mode=args.feature_mode)
+            # Intersect channels across sessions for this patient (after include/exclude)
+            common_chans = intersect_channels_across(patient_files, include, exclude)
+            if not common_chans:
+                logging.warning(f"Patient {pid}: no common EEG-* channels across sessions after include/exclude; skipping.")
+                continue
 
-        # Label encoder and baseline chance
-        le = LabelEncoder().fit(feat_df["label"])
-        p0 = 1.0 / len(le.classes_)
+            # Build combined raw with unique epochs
+            combined = []
+            epoch_offset = 0
+            for p in patient_files:
+                raw = pd.read_csv(p)
+                if args.binary:
+                    raw = raw[raw["label"].isin(["left","right"])].copy()
 
-        # Feature columns
-        feature_cols = select_feature_columns(feat_df, args.feature_mode)
-        # Per-channel loop
-        res_rows = []
-        for ch in sorted(feat_df["channel"].unique()):
-            ch_out_dir = patient_dir / f"model_outputs"  # base container (compat with your summarizer expects deeper dirs)
-            rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm)
-            for r in rows:
-                r["patient"] = pid
-                r["session"] = sid
-                r["task"] = "binary" if args.binary else "multiclass"
-                r["feature_mode"] = args.feature_mode
-                res_rows.append(r)
+                # Filter channels to intersection
+                use = ["epoch","label","time"] + common_chans
+                missing = [c for c in use if c not in raw.columns]
+                if missing:
+                    # Shouldn't happen because we intersected, but guard anyway.
+                    logging.debug(f"{p.name}: missing expected columns {missing}; skipping this session for Patient {pid}.")
+                    continue
 
-        # Per-patient summary.csv
-        pd.DataFrame(res_rows).sort_values(["model","accuracy"], ascending=[True, False]).to_csv(patient_dir / "summary.csv", index=False)
-        all_rows.extend(res_rows)
+                # Make epoch ids unique across sessions
+                max_ep = int(raw["epoch"].max()) if len(raw) else -1
+                raw = raw[use].copy()
+                raw["epoch"] = raw["epoch"].astype(int) + epoch_offset
+                epoch_offset += (max_ep + 1) if max_ep >= 0 else 0
+
+                combined.append(raw)
+
+            if not combined:
+                logging.warning(f"Patient {pid}: no usable sessions after filtering; skipping.")
+                continue
+
+            raw_combined = pd.concat(combined, ignore_index=True)
+
+            # Build features
+            spi_bands = None
+            if args.spi_bands and args.spi_bands.strip().lower() not in {"", "all", "auto"}:
+                toks = [t.strip().lower() for t in args.spi_bands.split(",") if t.strip()]
+                allowed = {"theta","mu","beta","gamma"}
+                spi_bands = {t for t in toks if t in allowed}
+                if "gamma" in spi_bands and not args.include_gamma:
+                    logging.warning("`--spi_bands` includes 'gamma' but --include_gamma=0; ignoring 'gamma'.")
+                    spi_bands.discard("gamma")
+
+            feat_df, fs = build_feature_table(raw_combined, include_gamma=bool(args.include_gamma),
+                                              use_tqdm=not args.no_tqdm, spi_bands=spi_bands,
+                                              feature_mode=args.feature_mode)
+
+            if feat_df.empty:
+                logging.warning(f"Patient {pid}: feature table is empty after combination; skipping.")
+                continue
+
+            # Label encoder and baseline chance
+            le = LabelEncoder().fit(feat_df["label"])
+            p0 = 1.0 / len(le.classes_)
+
+            # Feature columns
+            feature_cols = select_feature_columns(feat_df, args.feature_mode)
+
+            # Per-channel loop (combined sessions)
+            res_rows = []
+            for ch in sorted(feat_df["channel"].unique()):
+                ch_out_dir = patient_dir / "model_outputs"
+                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0,
+                                              k_grid=(5,8,10), use_tqdm=not args.no_tqdm)
+                for r in rows:
+                    r["patient"] = pid
+                    r["session"] = "all"   # mark as combined
+                    r["task"] = "binary" if args.binary else "multiclass"
+                    r["feature_mode"] = args.feature_mode
+                    res_rows.append(r)
+
+            # Per-patient summary.csv
+            if res_rows:
+                pd.DataFrame(res_rows).sort_values(["model","accuracy"], ascending=[True, False]) \
+                    .to_csv(patient_dir / "summary.csv", index=False)
+                all_rows.extend(res_rows)
+
+    else:
+        # Original per-session behavior
+        for p, pid, sid in tqdm(parsed, desc="Subjects"):
+            patient_dir, tag = patient_out_dir(out_root, pid, args.binary, args.feature_mode)
+
+            raw = pd.read_csv(p)
+            # Filter to binary left/right (labels are 'left'/'right' from ingest)
+            if args.binary:
+                raw = raw[raw["label"].isin(["left","right"])].copy()
+            # Channel include/exclude
+            chan_cols = [c for c in raw.columns if c.startswith("EEG-")]
+            include_set = {s.strip() for s in args.include_channels.split(",") if s.strip()}
+            exclude_set = {s.strip() for s in args.exclude_channels.split(",") if s.strip()}
+            if include_set:
+                chan_cols = [c for c in chan_cols if c.replace("EEG-","") in include_set]
+            if exclude_set:
+                chan_cols = [c for c in chan_cols if c.replace("EEG-","") not in exclude_set]
+            # Rebuild raw with selected columns for feature extraction
+            use = ["epoch","label","time"] + chan_cols
+            raw = raw[use]
+
+            # Build features
+            spi_bands = None
+            if args.spi_bands and args.spi_bands.strip().lower() not in {"", "all", "auto"}:
+                toks = [t.strip().lower() for t in args.spi_bands.split(",") if t.strip()]
+                allowed = {"theta","mu","beta","gamma"}
+                spi_bands = {t for t in toks if t in allowed}
+                if "gamma" in spi_bands and not args.include_gamma:
+                    logging.warning("`--spi_bands` includes 'gamma' but --include_gamma=0; ignoring 'gamma'.")
+                    spi_bands.discard("gamma")
+
+            feat_df, fs = build_feature_table(raw, include_gamma=bool(args.include_gamma), use_tqdm=not args.no_tqdm,
+                                              spi_bands=spi_bands, feature_mode=args.feature_mode)
+
+            if feat_df.empty:
+                logging.warning(f"{p.name}: feature table is empty; skipping.")
+                continue
+
+            # Label encoder and baseline chance
+            le = LabelEncoder().fit(feat_df["label"])
+            p0 = 1.0 / len(le.classes_)
+
+            # Feature columns
+            feature_cols = select_feature_columns(feat_df, args.feature_mode)
+            # Per-channel loop
+            res_rows = []
+            for ch in sorted(feat_df["channel"].unique()):
+                ch_out_dir = patient_dir / "model_outputs"  # base container (compat with your summarizer expects deeper dirs)
+                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm)
+                for r in rows:
+                    r["patient"] = pid
+                    r["session"] = sid
+                    r["task"] = "binary" if args.binary else "multiclass"
+                    r["feature_mode"] = args.feature_mode
+                    res_rows.append(r)
+
+            # Per-patient summary.csv
+            if res_rows:
+                pd.DataFrame(res_rows).sort_values(["model","accuracy"], ascending=[True, False]).to_csv(patient_dir / "summary.csv", index=False)
+                all_rows.extend(res_rows)
 
     # Cross-subject summary
     if all_rows:
-        pd.DataFrame(all_rows).sort_values(["patient","model","accuracy"], ascending=[True, True, False]).to_csv(out_root / "summary_all_patients.csv", index=False)
+        df_all = pd.DataFrame(all_rows)
+        sort_cols = ["patient","model","accuracy"] if "session" not in df_all.columns else ["patient","model","accuracy"]
+        df_all.sort_values(sort_cols, ascending=[True, True, False]).to_csv(out_root / "summary_all_patients.csv", index=False)
 
     logging.info("Done.")
+
 if __name__ == "__main__":
     main()
