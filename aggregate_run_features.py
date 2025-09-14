@@ -212,7 +212,7 @@ def main():
     plt.xlabel("Weighted importance (aggregated)")
     plt.title("Top 20 features (weighted)")
     plt.tight_layout()
-    plt.savefig(base / "agg_feature_top20.png", dpi=150)
+    plt.savefig(base / f"agg_feature_top20_{args.alpha}.png", dpi=150)
     plt.close()
 
     # Channel × model accuracy heatmap (mean across rows)

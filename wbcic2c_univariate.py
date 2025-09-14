@@ -208,16 +208,19 @@ def get_models():
             random_state=42)
     }
 
-def build_pipelines(models: Dict[str, object]) -> Dict[str, Pipeline]:
+def build_pipelines(models: Dict[str, object], zscore_all: bool = False) -> Dict[str, Pipeline]:
     pipes = {}
     for name, clf in models.items():
         steps = [("imputer", SimpleImputer(strategy="median"))]
-        if name != "RandomForest":
+        # If --zscore, scale for ALL models (incl. RF). Otherwise keep old behavior.
+        if zscore_all or name != "RandomForest":
             steps.append(("scaler", StandardScaler()))
+        # SelectKBest is after scaling; fit inside CV (no leakage).
         steps.append(("fs", SelectKBest(score_func=f_classif, k=10)))
         steps.append(("clf", clf))
         pipes[name] = Pipeline(steps)
     return pipes
+
 
 def binomial_p_value(n_correct: int, n_total: int, p0: float) -> float:
     return float(stats.binom.sf(n_correct-1, n_total, p0))
@@ -247,14 +250,16 @@ def choose_outer_splits(y: np.ndarray, max_splits=5) -> int:
     return max(2, min(max_splits, int(min_per_class)))
 
 def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, label_encoder: LabelEncoder,
-                           feature_cols: List[str], p0: float, k_grid=(5,8,10), use_tqdm=True):
+                           feature_cols: List[str], p0: float, k_grid=(5,8,10), use_tqdm=True,
+                           zscore_all: bool = False):
     ch_df = feat_df[feat_df["channel"] == channel].reset_index(drop=True)
     if ch_df.empty:
         return []
     y = label_encoder.transform(ch_df["label"].values)
     X = ch_df[feature_cols].to_numpy()
     n_splits = choose_outer_splits(y, max_splits=5)
-    models = get_models(); pipes = build_pipelines(models)
+    models = get_models()
+    pipes = build_pipelines(models, zscore_all=zscore_all)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -354,6 +359,8 @@ def main():
     ap.add_argument("--run_tag", type=str, default="", help="Optional extra tag for the run_id.")
     ap.add_argument("--no_tqdm", action="store_true", help="Disable progress bars.")
     ap.add_argument("--verbose", action="store_true", help="Verbose logging (DEBUG).")
+    ap.add_argument("-z", "--zscore", action="store_true",
+                    help="Z-score features within each CV training fold (no label leakage).")
     ap.add_argument("--session_combi", action="store_true",
                     help="Combine all sessions per patient into a single analysis (intersects channel set; renumbers epochs).")
     args = ap.parse_args()
@@ -400,6 +407,9 @@ def main():
 
     if args.session_combi:
         logging.info("Running in --session_combi mode: combining sessions per patient.")
+        if args.zscore:
+            logging.info("Z-scoring features inside CV folds (no leakage).")
+
         # Group files by patient
         by_patient: Dict[int, List[Path]] = {}
         for p, pid, sid in parsed:
@@ -475,7 +485,7 @@ def main():
             for ch in sorted(feat_df["channel"].unique()):
                 ch_out_dir = patient_dir / "model_outputs"
                 rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0,
-                                              k_grid=(5,8,10), use_tqdm=not args.no_tqdm)
+                                              k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore)
                 for r in rows:
                     r["patient"] = pid
                     r["session"] = "all"   # mark as combined
@@ -537,7 +547,7 @@ def main():
             res_rows = []
             for ch in sorted(feat_df["channel"].unique()):
                 ch_out_dir = patient_dir / "model_outputs"  # base container (compat with your summarizer expects deeper dirs)
-                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm)
+                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore)
                 for r in rows:
                     r["patient"] = pid
                     r["session"] = sid

@@ -5,6 +5,8 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+from matplotlib import colors
+
 from scipy.stats import combine_pvalues
 
 # --------------------------
@@ -110,7 +112,7 @@ def main():
     ylim_start = 0.475 if args.task == "binary" else 0.20
 
     # --------------------------
-    # Fig 1 — heatmap
+    # Fig 1 — heatmap (capped scale with turquoise at p=0.05)
     # --------------------------
     heatmap_data = agg.pivot(index="patient", columns="model", values="simes_p").sort_index()
     combined_row = pd.Series(
@@ -120,21 +122,52 @@ def main():
     )
     heatmap_with_combined = pd.concat([heatmap_data, combined_row.to_frame().T])
 
+    # Convert to -log10(p), guard against zeros
+    eps = 1e-300
+    neglogp = -np.log10(np.clip(heatmap_with_combined.astype(float), eps, 1.0))
+
+    alpha = getattr(args, "alpha", 0.05)
+    thr = -np.log10(alpha)  # ≈ 1.301 for alpha=0.05
+
+    # AUTO upper limit: max observed -log10(p), but at least include the threshold
+    data_max = float(np.nanmax(neglogp.values))
+    cap = max(data_max, thr)
+
+    # Colormap that pins the threshold to a turquoise-ish mid color
+    base = plt.get_cmap("viridis")
+    frac = min(1.0, thr / cap)  # position of the threshold in [0,1]
+    cmap = colors.LinearSegmentedColormap.from_list(
+        "viridis_thr",
+        [(0.0, base(0.00)),      # dark at 0 (p≈1)
+         (frac, base(0.50)),     # turquoise at p=alpha
+         (1.0, base(1.00))]      # yellow at the dataset max
+    )
+
     fig, ax = plt.subplots(figsize=(7.8, 4.8))
     hm = sns.heatmap(
-        -np.log10(heatmap_with_combined.astype(float)),
+        neglogp,
         annot=heatmap_with_combined.applymap(lambda x: f"{x:.3g}"),
-        fmt="", cmap="viridis", cbar_kws={'label': '-log10(p)'},
-        ax=ax, linewidths=0.5, linecolor='white',
+        fmt="", cmap=cmap, vmin=0, vmax=cap,
+        cbar_kws={"label": "-log10(p)", "ticks": ([0, thr, cap] if thr <= cap else [0, cap])},
+        ax=ax, linewidths=0.5, linecolor="white",
         annot_kws={"fontsize": 8}
     )
+
+    # Optional: mark the threshold on the colorbar
+    cbar = hm.collections[0].colorbar
+    if thr <= cap:
+        cbar.ax.axhline(thr / cap, color="k", linewidth=1)
+
     ax.set_xlabel("model")
     ax.set_ylabel("patient")
     ax.set_title(f"Per-patient × classifier significance (Simes p) [{args.task}]")
     ax.set_xticklabels(ax.get_xticklabels(), rotation=15, ha="right")
     ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
-    fig.savefig(outdir / f"fig1_heatmap{suffix}.png", dpi=300, bbox_inches="tight")
+
+    fig.savefig(outdir / f"fig1_heatmap_{args.task}.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
+
+
 
     # --------------------------
     # Fig 2 — overall bars
@@ -168,27 +201,53 @@ def main():
     plt.close(fig)
 
     # --------------------------
-    # Fig 4 — per-patient means with stars
+    # Fig 4 — per-patient means with stars (clean legend)
     # --------------------------
     sig_thresh = 0.05
-    agg_plot = agg.copy()
-    agg_plot["sig"] = agg_plot["simes_p"].apply(lambda p: "*" if p < sig_thresh else "")
+
+    patients = sorted(agg["patient"].unique())
+    models = ["ElasticNetLogReg", "RandomForest", "SVM(linear)"]  # fixed order
+
+    pivot_mean = (
+        agg.pivot(index="patient", columns="model", values="mean_acc")
+           .reindex(index=patients, columns=models)
+    )
+    pivot_p = (
+        agg.pivot(index="patient", columns="model", values="simes_p")
+           .reindex(index=patients, columns=models)
+    )
+    pivot_star = pivot_p.applymap(lambda p: "*" if (pd.notna(p) and p < sig_thresh) else "")
 
     fig, ax = plt.subplots(figsize=(9.2, 4.4))
-    g = sns.barplot(x="patient", y="mean_acc", hue="model", data=agg_plot, ax=ax)
-    ax.axhline(chance, linestyle="--")
-    ax.set_ylim(ylim_start, max(chance + 0.1, float(agg_plot["mean_acc"].max()) + 0.03))
+    x = np.arange(len(patients))
+    n_models = len(models)
+    bar_w = 0.8 / n_models
+
+    # one color per model, add legend only once
+    for j, model in enumerate(models):
+        dx = (j - (n_models - 1) / 2.0) * bar_w
+        vals = pivot_mean[model].values
+        bars = ax.bar(x + dx, vals, width=bar_w, label=model)
+
+        # add stars above bars
+        for i, bar in enumerate(bars):
+            s = pivot_star.iloc[i, j]
+            if s:
+                ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
+                        s, ha="center", va="bottom", fontsize=10)
+
+    chance = 0.5 if args.task == "binary" else 0.25
+    ylim_start = 0.475 if args.task == "binary" else 0.20
+    ax.axhline(chance, linestyle="--", color="k", linewidth=1)
+    ax.set_ylim(ylim_start, float(np.nanmax(pivot_mean.values)) + 0.05)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(p) for p in patients])
     ax.set_xlabel("patient")
     ax.set_ylabel("mean accuracy")
     ax.set_title(f"Per-patient mean accuracies (stars = p<0.05 by Simes) [{args.task}]")
-    # stars
-    labels_sorted = agg_plot.sort_values(["patient", "model"])["sig"].tolist()
-    idx = 0
-    for container in ax.containers:
-        lab_chunk = labels_sorted[idx:idx + len(container)]
-        idx += len(container)
-        ax.bar_label(container, labels=lab_chunk, padding=3, fontsize=9)
-    ax.legend(title="model", loc="best", frameon=True)
+    ax.legend(title="model", frameon=True)
+
     fig.savefig(outdir / f"fig4_patient_means{suffix}.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
