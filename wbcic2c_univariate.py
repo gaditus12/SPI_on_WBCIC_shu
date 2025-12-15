@@ -230,6 +230,7 @@ def select_feature_columns(feat_df: pd.DataFrame, feature_mode: str):
     all_cols = [c for c in feat_df.columns if c not in meta]
     spi_cols = [c for c in all_cols if c.startswith("spi50_") or c.startswith("spi_states_")]
     non_spi_cols = [c for c in all_cols if c not in spi_cols]
+
     if feature_mode == "spi_only":
         chosen = spi_cols
     elif feature_mode == "spi_50":
@@ -238,56 +239,107 @@ def select_feature_columns(feat_df: pd.DataFrame, feature_mode: str):
         chosen = non_spi_cols
     elif feature_mode == "domain_spi_50":
         chosen = non_spi_cols + [c for c in all_cols if c.startswith("spi50_")]
+    elif feature_mode == "domain_noise":
+        # use domain only here; noise gets added inside CV
+        chosen = non_spi_cols
     else:
         chosen = non_spi_cols + spi_cols
+
     if len(chosen) == 0:
         raise ValueError(f"No features selected for mode '{feature_mode}'.")
     return chosen
+
 
 def choose_outer_splits(y: np.ndarray, max_splits=5) -> int:
     _, counts = np.unique(y, return_counts=True)
     min_per_class = counts.min()
     return max(2, min(max_splits, int(min_per_class)))
 
-def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, label_encoder: LabelEncoder,
-                           feature_cols: List[str], p0: float, k_grid=(5,8,10), use_tqdm=True,
-                           zscore_all: bool = False):
+def run_univariate_channel(
+    feat_df: pd.DataFrame, channel: str, out_dir: Path, label_encoder: LabelEncoder,
+    feature_cols: List[str], p0: float, k_grid=(5,8,10), use_tqdm=True,
+    zscore_all: bool = False, feature_mode: str = "all"
+):
     ch_df = feat_df[feat_df["channel"] == channel].reset_index(drop=True)
     if ch_df.empty:
         return []
     y = label_encoder.transform(ch_df["label"].values)
-    X = ch_df[feature_cols].to_numpy()
+
+    # Base X from selected feature columns
+    X_base = ch_df[feature_cols].to_numpy()
+
+    # ----- Build label-independent but structured noise if requested -----
+    noise_full = None
+    if feature_mode == "domain_noise":
+        # Identify how many SPI columns exist for this channel to match count (usually 20)
+        all_cols = [c for c in feat_df.columns if c not in ["epoch","channel","label"]]
+        spi_cols = [c for c in all_cols if c.startswith("spi50_") or c.startswith("spi_states_")]
+        n_noise = max(1, len(spi_cols))  # fallback to >=1
+        n_rows = len(ch_df)
+
+        # Use the SPI column stats to match scale; if missing, default to 0/1
+        if spi_cols:
+            spi_mat = ch_df[spi_cols].to_numpy()
+            col_means = np.nan_to_num(np.nanmean(spi_mat, axis=0), nan=0.0)
+            col_stds  = np.nan_to_num(np.nanstd(spi_mat, axis=0),  nan=1.0)
+        else:
+            col_means = np.zeros(n_noise)
+            col_stds  = np.ones(n_noise)
+
+        # Correlated Gaussian noise (rho=0.5 off-diagonal) for plausibility/confusability
+        rho = 0.5
+        Sigma = np.full((n_noise, n_noise), rho, dtype=float)
+        np.fill_diagonal(Sigma, 1.0)
+
+        rng = np.random.RandomState(42)  # deterministic per channel for reproducibility
+        Z = rng.multivariate_normal(mean=np.zeros(n_noise), cov=Sigma, size=n_rows)
+
+        # Match marginal scale of SPI features
+        # If counts differ (shouldn't), broadcast safely
+        scale = (col_stds[:n_noise] if len(col_stds) >= n_noise else np.pad(col_stds, (0, n_noise-len(col_stds)), constant_values=1.0))
+        shift = (col_means[:n_noise] if len(col_means) >= n_noise else np.pad(col_means, (0, n_noise-len(col_means)), constant_values=0.0))
+        noise_full = Z * scale + shift
+
+        # Concatenate to domain base
+        X = np.hstack([X_base, noise_full])
+    else:
+        X = X_base
+    # --------------------------------------------------------------------
+
     n_splits = choose_outer_splits(y, max_splits=5)
     models = get_models()
     pipes = build_pipelines(models, zscore_all=zscore_all)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
+
+    inner = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
+    gs = GridSearchCV(pipes[list(models.keys())[0]], {"fs__k": list(k_grid)}, cv=inner,
+                      scoring="accuracy", n_jobs=-1, refit=True)  # template; we'll overwrite per model below
+
+    outer = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
     for model_name, pipe in pipes.items():
         y_true_all, y_pred_all = [], []
         fold_importances = []
 
-        inner = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
-        gs = GridSearchCV(pipe, {"fs__k": list(k_grid)}, cv=inner,
-                          scoring="accuracy", n_jobs=-1, refit=True)
-
-        outer = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
         for tr, te in outer.split(X, y):
+            # No label leakage: noise_full (if any) was generated without labels and is sliced here.
+            # Grid search per-fold
+            gs = GridSearchCV(pipe, {"fs__k": list(k_grid)}, cv=inner,
+                              scoring="accuracy", n_jobs=-1, refit=True)
             gs.fit(X[tr], y[tr])
             best_pipe = gs.best_estimator_
             y_pred = best_pipe.predict(X[te])
 
             y_true_all.extend(y[te]); y_pred_all.extend(y_pred)
-            # aggregate importance mask if available
-            imp = None
+
             try:
                 fs = best_pipe.named_steps["fs"]
                 mask = fs.get_support()
-                imp = pd.Series(mask.astype(int), index=feature_cols)
+                imp = pd.Series(mask.astype(int), index=[*feature_cols] + ([] if noise_full is None else [f"noise_{i}" for i in range(noise_full.shape[1])]))
+                fold_importances.append(imp)
             except Exception:
                 pass
-            if imp is not None:
-                fold_importances.append(imp)
 
         acc = accuracy_score(y_true_all, y_pred_all)
         f1m = f1_score(y_true_all, y_pred_all, average="macro")
@@ -306,11 +358,20 @@ def run_univariate_channel(feat_df: pd.DataFrame, channel: str, out_dir: Path, l
             "accuracy": float(acc), "f1_macro": float(f1m),
             "n_total": int(n_total), "n_correct": int(n_correct), "p_value": float(pval)
         })
+
     return rows
 
+
 def mode_label(feature_mode: str) -> str:
-    return {"all":"combi", "spi_only":"spi_only", "no_spi":"no_spi",
-            "spi_50":"spi_50", "domain_spi_50":"domain_spi_50"}[feature_mode]
+    return {
+        "all":"combi",
+        "spi_only":"spi_only",
+        "no_spi":"no_spi",
+        "spi_50":"spi_50",
+        "domain_spi_50":"domain_spi_50",
+        "domain_noise":"domain_noise",
+    }[feature_mode]
+
 
 def patient_out_dir(root_out: Path, pid: int, binary: bool, feature_mode: str) -> Tuple[Path, str]:
     tag = f"p{pid}_{'binary' if binary else 'multiclass'}_{mode_label(feature_mode)}"
@@ -351,9 +412,12 @@ def main():
     ap.add_argument("--include_channels", type=str, default="", help="Optional include filter (comma list, matches CSV column suffixes).")
     ap.add_argument("--exclude_channels", type=str, default="", help="Optional exclude filter.")
     ap.add_argument("--include_gamma", type=int, default=1, help="Include gamma band in SPI + domain features (1/0).")
-    ap.add_argument("--feature_mode", type=str, default="all",
-                    choices=["all","spi_only","no_spi","domain_spi_50","spi_50"],
-                    help="Feature set: all = domain+SPI, spi_only = SPI only, no_spi = domain only.")
+    ap.add_argument(
+        "--feature_mode", type=str, default="all",
+        choices=["all","spi_only","no_spi","domain_spi_50","spi_50","domain_noise"],
+        help="Feature set: all = domain+SPI, spi_only = SPI only, no_spi = domain only, domain_noise = domain + label-independent noise."
+    )
+
     ap.add_argument("--spi_bands", type=str, default="", help="Comma-separated bands for SPI (theta,mu,beta,gamma). If empty: all.")
     ap.add_argument("--out_root", type=str, required=True, help="Output root (e.g., outputs/runs/2025-09-05_2C_spiOnly_ds250_car_ch10).")
     ap.add_argument("--run_tag", type=str, default="", help="Optional extra tag for the run_id.")
@@ -485,7 +549,7 @@ def main():
             for ch in sorted(feat_df["channel"].unique()):
                 ch_out_dir = patient_dir / "model_outputs"
                 rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0,
-                                              k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore)
+                                              k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore,feature_mode=args.feature_mode)
                 for r in rows:
                     r["patient"] = pid
                     r["session"] = "all"   # mark as combined
@@ -547,7 +611,7 @@ def main():
             res_rows = []
             for ch in sorted(feat_df["channel"].unique()):
                 ch_out_dir = patient_dir / "model_outputs"  # base container (compat with your summarizer expects deeper dirs)
-                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore)
+                rows = run_univariate_channel(feat_df, ch, ch_out_dir, le, feature_cols, p0=p0, k_grid=(5,8,10), use_tqdm=not args.no_tqdm, zscore_all=args.zscore, feature_mode=args.feature_mode)
                 for r in rows:
                     r["patient"] = pid
                     r["session"] = sid
